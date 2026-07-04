@@ -1,0 +1,131 @@
+# DroidScan — Docker Compose
+# Run: docker-compose up --build
+
+x-worker-env: &worker-env
+  DATABASE_URL:          postgresql://droidscan:droidscan@postgres/droidscan
+  REDIS_URL:             redis://redis:6379/0
+  # No hardcoded fallback values here on purpose — these keys must come
+  # from your local .env (copy .env.example -> .env and fill them in).
+  ABUSEIPDB_KEY:         ${ABUSEIPDB_KEY:-}
+  VIRUSTOTAL_KEY:        ${VIRUSTOTAL_KEY:-}
+  SANDBOX_TIMEOUT:       ${SANDBOX_TIMEOUT:-60}
+  SKIP_DYNAMIC_SANDBOX:  ${SKIP_DYNAMIC_SANDBOX:-true}
+  # Dynamic sandbox connects to an emulator/device already running on the
+  # host — see .env.example for one-time host setup steps.
+  ANDROID_ADB_HOST:      ${ANDROID_ADB_HOST:-}
+  ANDROID_ADB_PORT:      ${ANDROID_ADB_PORT:-5555}
+  ANDROID_SERIAL:        ${ANDROID_SERIAL:-}
+  FRIDA_HOST:            ${FRIDA_HOST:-127.0.0.1:27042}
+
+services:
+
+  redis:
+    image: redis:7-alpine
+    ports:
+      - "6379:6379"
+    healthcheck:
+      test: ["CMD", "redis-cli", "ping"]
+      interval: 5s
+      timeout: 3s
+      retries: 5
+
+  postgres:
+    image: postgres:15-alpine
+    environment:
+      POSTGRES_USER:     droidscan
+      POSTGRES_PASSWORD: droidscan
+      POSTGRES_DB:       droidscan
+    ports:
+      - "5432:5432"
+    volumes:
+      - postgres_data:/var/lib/postgresql/data
+    healthcheck:
+      test: ["CMD-SHELL", "pg_isready -U droidscan"]
+      interval: 5s
+      timeout: 3s
+      retries: 10
+
+  api:
+    build:
+      context: .
+      dockerfile: backend/Dockerfile
+    ports:
+      - "8000:8000"
+    environment:
+      <<: *worker-env
+    volumes:
+      - uploads:/app/uploads
+      - reports:/app/reports
+    depends_on:
+      redis:    { condition: service_healthy }
+      postgres: { condition: service_healthy }
+    command: uvicorn app.main:app --host 0.0.0.0 --port 8000
+
+  # ── Independent workers ─────────────────────────────────────────────────────
+  # Each worker only pulls jobs from ITS OWN queue (-Q flag), which is what
+  # makes static and dynamic analysis run truly in parallel and independently.
+  # Replaces the old single `worker` service (celery -A tasks worker, no -Q,
+  # which consumed everything off one implicit "celery" queue).
+
+  worker-static:
+    build:
+      context: .
+      dockerfile: backend/Dockerfile
+    environment:
+      <<: *worker-env
+    volumes:
+      - uploads:/app/uploads
+      - reports:/app/reports
+    depends_on:
+      redis:    { condition: service_healthy }
+      postgres: { condition: service_healthy }
+    command: celery -A app.workers.tasks worker --loglevel=info -Q static --concurrency=2 -n static@%h
+
+  worker-dynamic:
+    build:
+      context: .
+      dockerfile: backend/Dockerfile
+    environment:
+      <<: *worker-env
+    volumes:
+      - uploads:/app/uploads
+      - reports:/app/reports
+    # Lets ANDROID_ADB_HOST=host.docker.internal resolve on Linux too
+    # (Mac/Windows Docker Desktop already do this by default).
+    extra_hosts:
+      - "host.docker.internal:host-gateway"
+    depends_on:
+      redis:    { condition: service_healthy }
+      postgres: { condition: service_healthy }
+    # concurrency=1: dynamic analysis drives one connected emulator/device
+    # per job, so we don't want two dynamic jobs contending for it yet.
+    # Bump this once multiple emulator instances are wired up.
+    command: celery -A app.workers.tasks worker --loglevel=info -Q dynamic --concurrency=1 -n dynamic@%h
+
+  worker-report:
+    build:
+      context: .
+      dockerfile: backend/Dockerfile
+    environment:
+      <<: *worker-env
+    volumes:
+      - uploads:/app/uploads
+      - reports:/app/reports
+    depends_on:
+      redis:    { condition: service_healthy }
+      postgres: { condition: service_healthy }
+    command: celery -A app.workers.tasks worker --loglevel=info -Q report --concurrency=2 -n report@%h
+
+  frontend:
+    build:
+      context: ./frontend
+      dockerfile: Dockerfile
+    ports:
+      - "3000:80"
+    depends_on:
+      - api
+
+volumes:
+  postgres_data:
+  uploads:
+  reports:
